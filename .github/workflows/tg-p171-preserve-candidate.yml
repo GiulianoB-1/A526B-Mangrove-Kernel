@@ -1,0 +1,115 @@
+name: TG P171 preserve recovery candidate and extract FUSE review (NO FLASH)
+
+on:
+  push:
+    branches:
+      - recovery/tg-p171-bakasu-source
+    paths:
+      - .github/workflows/tg-p171-preserve-candidate.yml
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: tg-p171-preserve-candidate
+  cancel-in-progress: false
+
+jobs:
+  preserve:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: tg-p171-recovery-r2-unverified
+      RECOVERY_RUN: '46279416294'
+      RECOVERY_SHA: f65383672b1d0de7cc1635f3e05b66142c812f1a
+    steps:
+      - name: Confirm exact successful recovery run and artifacts
+        run: |
+          set -Eeuo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$RECOVERY_RUN" | jq -e --arg sha "$RECOVERY_SHA" '.head_sha == $sha and .conclusion == "success"'
+          gh api "repos/$GH_REPO/actions/artifacts/15318438460" | jq -e --argjson run "$RECOVERY_RUN" '.workflow_run.id == $run and .expired == false and .name == "TG-P171-RECOVERY-CANDIDATE-46279416294"'
+          gh api "repos/$GH_REPO/actions/artifacts/15318627665" | jq -e --argjson run "$RECOVERY_RUN" '.workflow_run.id == $run and .expired == false and .name == "TG-P171-RECOVERY-AUDIT-46279416294"'
+      - name: Download exact candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-RECOVERY-CANDIDATE-46279416294
+          run-id: 46279416294
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Download original recovery audit
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-RECOVERY-AUDIT-46279416294
+          run-id: 46279416294
+          github-token: ${{ github.token }}
+          path: audit
+      - name: Verify archived data against original and recovery fingerprints
+        run: |
+          set -Eeuo pipefail
+          cd candidate
+          sha256sum -c SHA256SUMS
+          printf '%s  %s\n' \
+            a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb final.config \
+            c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891 a52xq.autofdo \
+            5223dc49b2324bbdc37e7475515886970d6e80b1ee2110be750f66775e5c02b2 Image.candidate \
+            5f6245fe85565aeeb710f8471f2bfa5bc9eb63fb0aef70e967162733f3e8c5dc vmlinux.candidate | sha256sum -c -
+          grep -Fxq normalized_config_match=true reference-comparison.txt
+          grep -Fxq source_equivalence=NOT_PROVEN reference-comparison.txt
+          grep -Fxq flash_authorization=NO reference-comparison.txt
+          grep -Fxq bakasu_checkout=239e1e8871b8fcd51a6e5b3002e0ba522fdd99fb provenance.txt
+          grep -Fxq candidate_workflow_sha=743b3b2bda86f50e6fc08fb6b90775bb0e61406b provenance.txt
+          test -s p171-applied-source.tar.zst
+      - name: Extract FUSE review files from the actual applied tree
+        run: |
+          set -Eeuo pipefail
+          mkdir -p fuse-review
+          tar --zstd -xf candidate/p171-applied-source.tar.zst -C fuse-review \
+            touchgrass-a52xq/fs/fuse \
+            touchgrass-a52xq/fs/read_write.c \
+            touchgrass-a52xq/include/uapi/linux/fuse.h \
+            touchgrass-a52xq/include/linux/fs.h
+          test -s fuse-review/touchgrass-a52xq/fs/fuse/passthrough.c
+          cp candidate/provenance.txt candidate/reference-comparison.txt fuse-review/
+          (cd fuse-review; find touchgrass-a52xq -type f -print0 | sort -z | xargs -0 sha256sum > FILE-SHA256SUMS)
+          tar --zstd -cf fuse-review.tar.zst -C fuse-review .
+          sha256sum fuse-review.tar.zst > fuse-review.tar.zst.sha256
+      - name: Upload small source review artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P171-FUSE-SOURCE-REVIEW
+          path: fuse-review/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Prepare private draft release for candidate preservation
+        run: |
+          set -Eeuo pipefail
+          # A draft is visible to repository writers, not a published kernel.
+          # Do not overwrite existing assets or promote a verified baseline tag.
+          tar --zstd -cf recovery-audit.tar.zst -C audit .
+          cat > RELEASE-NOTES.md <<'EOF'
+          Reconstructed P171 BakaSU AutoFDO reference candidate. NO FLASH.
+          Original run: 39308964476; recovery run: 46279416294.
+          Original and rebuilt raw config and AutoFDO profile SHA256 match.
+          P168 final diff and P171 ramoops source before/after hashes match the original job logs.
+          Original and rebuilt Image and vmlinux hashes differ. Full source equivalence is NOT PROVEN.
+          This draft preserves the recovery archive before artifact expiration; it is not a baseline release.
+          EOF
+          # GitHub release individual assets must be under 2 GiB.
+          for file in candidate/* recovery-audit.tar.zst fuse-review.tar.zst fuse-review.tar.zst.sha256; do
+            test -f "$file"
+            test "$(stat -c %s "$file")" -lt 2147483648
+          done
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Draft already exists; refusing to overwrite preserved assets."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --draft --prerelease --target "$RECOVERY_SHA" \
+            --title "TG P171 R2 recovery candidate - UNVERIFIED - NO FLASH" \
+            --notes-file RELEASE-NOTES.md
+          gh release upload "$RELEASE_TAG" candidate/* recovery-audit.tar.zst fuse-review.tar.zst fuse-review.tar.zst.sha256
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,assets,url | tee preserved-release.json
+          jq -e '.isDraft == true and .isPrerelease == true' preserved-release.json
