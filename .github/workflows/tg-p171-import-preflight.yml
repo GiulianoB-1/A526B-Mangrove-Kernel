@@ -1,0 +1,115 @@
+name: TG P171 source import preflight (NO FLASH)
+on:
+  push:
+    branches:
+      - recovery/tg-p171-bakasu-source
+    paths:
+      - .github/workflows/tg-p171-import-preflight.yml
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Download exact recovered P171 candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-RECOVERY-CANDIDATE-46279416294
+          run-id: 46279416294
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Validate permanent archive identity and reference config/profile
+        run: |
+          set -Eeuo pipefail
+          cd candidate
+          sha256sum -c SHA256SUMS
+          printf '%s  %s\n' \
+            4c8a3b3bcd855f048dcc98fad85b47995180cf729e5ecea52044e45e76b5dccd p171-applied-source.tar.zst \
+            a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb final.config \
+            c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891 a52xq.autofdo | sha256sum -c -
+          grep -Fxq source_equivalence=NOT_PROVEN reference-comparison.txt
+          grep -Fxq flash_authorization=NO reference-comparison.txt
+      - name: Inspect complete tree before any Git import
+        run: |
+          set -Eeuo pipefail
+          mkdir -p unpack report
+          tar --zstd -tf candidate/p171-applied-source.tar.zst > report/archive-members.txt
+          tar --zstd -xf candidate/p171-applied-source.tar.zst -C unpack
+          ROOT=unpack/touchgrass-a52xq
+          test -f "$ROOT/Makefile"
+          test -f "$ROOT/fs/fuse/passthrough.c"
+          test -f "$ROOT/fs/fuse/backing.c"
+          test -f "$ROOT/KernelSU/kernel/Makefile"
+          test -L "$ROOT/drivers/kernelsu"
+          test ! -e "$ROOT/out"
+          python3 - "$ROOT" <<'PY'
+          import collections, hashlib, json, os, pathlib, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          report = pathlib.Path("report")
+          sizes = collections.Counter()
+          counts = collections.Counter()
+          largest = []
+          oversized = []
+          symlinks = []
+          nested_git = []
+          unusual = []
+          manifest = []
+          for dirpath, dirs, files in os.walk(root, followlinks=False):
+              for name in sorted(dirs + files):
+                  p = pathlib.Path(dirpath) / name
+                  rel = p.relative_to(root).as_posix()
+                  st = p.lstat()
+                  top = rel.split("/")[0]
+                  if name == ".git":
+                      nested_git.append(rel)
+                  if stat.S_ISLNK(st.st_mode):
+                      target = os.readlink(p)
+                      symlinks.append({"path":rel,"target":target})
+                      manifest.append({"path":rel,"mode":"120000","sha256":hashlib.sha256(os.fsencode(target)).hexdigest(),"target":target})
+                  elif stat.S_ISREG(st.st_mode):
+                      sizes[top] += st.st_size
+                      counts[top] += 1
+                      largest.append((st.st_size, rel))
+                      if st.st_size >= 100 * 1024 * 1024:
+                          oversized.append({"path":rel,"bytes":st.st_size})
+                      h = hashlib.sha256()
+                      with p.open("rb") as f:
+                          for b in iter(lambda: f.read(1024*1024), b""):
+                              h.update(b)
+                      manifest.append({"path":rel,"mode":"100755" if st.st_mode & 0o111 else "100644","sha256":h.hexdigest(),"bytes":st.st_size})
+                  elif not stat.S_ISDIR(st.st_mode):
+                      unusual.append(rel)
+          info = {
+              "classification":"UNVERIFIED_P171_RECONSTRUCTION_NO_FLASH",
+              "destination":"GiulianoB-1/A526B-TG-Source",
+              "source_archive_sha256":"4c8a3b3bcd855f048dcc98fad85b47995180cf729e5ecea52044e45e76b5dccd",
+              "regular_files":sum(counts.values()),
+              "regular_file_bytes":sum(sizes.values()),
+              "symlinks":len(symlinks),
+              "nested_git":nested_git,
+              "special_files":unusual,
+              "oversized_files":oversized,
+              "largest_files":[{"bytes":n,"path":p} for n,p in sorted(largest,reverse=True)[:50]],
+              "top_level":[{"path":p,"bytes":n,"files":counts[p]} for p,n in sizes.most_common()],
+          }
+          (report/"import-preflight.json").write_text(json.dumps(info,indent=2)+"\n")
+          (report/"symlinks.json").write_text(json.dumps(symlinks,indent=2)+"\n")
+          with (report/"source-file-manifest.jsonl").open("w") as f:
+              for item in sorted(manifest,key=lambda x:x["path"]):
+                  f.write(json.dumps(item,sort_keys=True)+"\n")
+          print(json.dumps(info,indent=2))
+          PY
+          cp candidate/provenance.txt candidate/reference-comparison.txt report/
+          sha256sum report/source-file-manifest.jsonl | tee report/source-file-manifest.sha256
+          echo "Preflight only. No source repository write, no kernel modification, no flash."
+      - name: Upload import preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P171-IMPORT-PREFLIGHT
+          path: report/
+          if-no-files-found: error
+          retention-days: 90
