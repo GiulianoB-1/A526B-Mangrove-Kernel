@@ -1,0 +1,167 @@
+name: TG P171 import exact reconstructed source (NO FLASH)
+on:
+  push:
+    branches:
+      - recovery/tg-p171-bakasu-source
+    paths:
+      - .github/workflows/tg-p171-import-source.yml
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: tg-p171-import-source
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Download pinned source candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-RECOVERY-CANDIDATE-46279416294
+          run-id: 46279416294
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Download independently generated file manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-IMPORT-PREFLIGHT
+          run-id: 46290649436
+          github-token: ${{ github.token }}
+          path: preflight
+      - name: Verify pinned inputs and unpack source
+        run: |
+          set -Eeuo pipefail
+          (cd candidate; sha256sum -c SHA256SUMS)
+          printf '%s  %s\n' \
+            4c8a3b3bcd855f048dcc98fad85b47995180cf729e5ecea52044e45e76b5dccd candidate/p171-applied-source.tar.zst \
+            a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb candidate/final.config \
+            c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891 candidate/a52xq.autofdo \
+            e9746c14a378d0924a865025290358a805d9627e0404c0a3fc1e09e92aed92f1 preflight/source-file-manifest.jsonl | sha256sum -c -
+          grep -Fxq source_equivalence=NOT_PROVEN candidate/reference-comparison.txt
+          grep -Fxq flash_authorization=NO candidate/reference-comparison.txt
+          mkdir unpack
+          tar --zstd -xf candidate/p171-applied-source.tar.zst -C unpack
+          ROOT=unpack/touchgrass-a52xq
+          test ! -e "$ROOT/.git"
+          test ! -e "$ROOT/.tg-recovery"
+          test ! -e "$ROOT/.github"
+          test ! -e "$ROOT/out"
+          test -L "$ROOT/drivers/kernelsu"
+          test -f "$ROOT/KernelSU/kernel/Makefile"
+          test -f "$ROOT/fs/fuse/passthrough.c"
+          test -f "$ROOT/fs/fuse/backing.c"
+          # Archive remains the authoritative complete snapshot. Only bundled
+          # toolchains are omitted from Git; do not delete them from preservation.
+          mv "$ROOT/toolchain" unpack/toolchain-preserved
+          mkdir "$ROOT/.tg-recovery"
+          cp candidate/final.config candidate/a52xq.autofdo candidate/provenance.txt candidate/reference-comparison.txt "$ROOT/.tg-recovery/"
+          cp preflight/source-file-manifest.jsonl preflight/import-preflight.json "$ROOT/.tg-recovery/"
+          cat > "$ROOT/.tg-recovery/IMPORT.md" <<'EOF'
+          # P171 reconstructed source candidate (NO FLASH)
+          Original build run 39308964476, source recovery run 46279416294.
+          This is the applied P171 BakaSU AutoFDO v2 candidate, not a verified baseline.
+          Original configuration and profile are byte-identical. Original binary hashes differ.
+          Complete preserved archive SHA256: 4c8a3b3bcd855f048dcc98fad85b47995180cf729e5ecea52044e45e76b5dccd
+          Preserved draft: https://github.com/GiulianoB-1/A526B-Mangrove-Kernel/releases/tag/untagged-43ff772c62a53165cd37
+          Source manifest covers all archived files and symlinks.
+          Only top-level toolchain/ is omitted from Git (12724 regular files, 161 symlinks).
+          Restore its exact contents from the pinned archive for direct builds.
+          BakaSU is vendored as source; nested Git metadata was not in the archive.
+          Build tooling must explicitly reproduce historical BakaSU version metadata
+          and pinned Clang 22 r596125, GCC cross tools, AutoFDO profile and config.
+          No kernel source edits or flashable package in this import.
+          EOF
+          python3 - "$ROOT" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          p = root / ".tg-recovery"
+          rows = [json.loads(l) for l in (p/"source-file-manifest.jsonl").read_text().splitlines()]
+          excluded = [r for r in rows if r["path"].startswith("toolchain/")]
+          assert len(rows) == 79853
+          assert len(excluded) == 12885
+          (p/"excluded-toolchain-files.jsonl").write_text("".join(json.dumps(r,sort_keys=True)+"\n" for r in excluded))
+          PY
+      - name: Create local source-only commit and verify all staged source blobs
+        run: |
+          set -Eeuo pipefail
+          ROOT=unpack/touchgrass-a52xq
+          cd "$ROOT"
+          git init -q -b main
+          git config user.name "TG Recovery"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config core.autocrlf false
+          git config core.filemode true
+          git config core.symlinks true
+          # Refuse any private PEM key before staging; public certificates are fine.
+          if grep -rlE -- '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----' certs/ 2>/dev/null; then
+            echo "::error::Private key material in certs; review before import"
+            exit 1
+          fi
+          git add -f -- .
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          root=pathlib.Path(".")
+          rows=[json.loads(l) for l in (root/".tg-recovery/source-file-manifest.jsonl").read_text().splitlines()]
+          expected={r["path"]:r for r in rows if not r["path"].startswith("toolchain/")}
+          entries={}
+          for record in subprocess.check_output(["git","ls-files","-s","-z"]).split(b"\0"):
+              if not record:
+                  continue
+              hdr,name=record.split(b"\t",1)
+              mode,oid,stage=hdr.decode().split()
+              assert stage=="0"
+              path=os.fsdecode(name)
+              if not path.startswith(".tg-recovery/"):
+                  entries[path]=(mode,oid)
+          assert set(entries)==set(expected), f"Missing: {list(set(expected)-set(entries))[:20]}; unexpected: {list(set(entries)-set(expected))[:20]}"
+          assert len(entries)==66968
+          for name,r in expected.items():
+              mode,oid=entries[name]
+              assert mode==r["mode"], f"Mode mismatch: {name}"
+              p=root/name
+              data=os.fsencode(os.readlink(p)) if mode=="120000" else p.read_bytes()
+              assert hashlib.sha256(data).hexdigest()==r["sha256"], f"Archive SHA mismatch: {name}"
+              blob=hashlib.sha1(f"blob {len(data)}\0".encode()+data).hexdigest()
+              assert blob==oid, f"Staged Git blob mismatch: {name}"
+          print(f"Verified {len(entries)} exact source entries (file content, mode, symlinks).")
+          PY
+          git commit -qm "Import P171 BakaSU AutoFDO v2 reconstructed source candidate (unverified, no flash)"
+          git fsck --full
+          git rev-parse HEAD | tee ../../import-commit.txt
+          git ls-tree -r HEAD | wc -l
+          git count-objects -vH
+      - name: Push only to empty private TG source repository
+        env:
+          TG_TOKEN: ${{ secrets.TG_RECOVERY_PAT }}
+        run: |
+          set -Eeuo pipefail
+          test -n "${TG_TOKEN:-}"
+          export GH_TOKEN="$TG_TOKEN"
+          gh api repos/GiulianoB-1/A526B-TG-Source | jq -e '.full_name=="GiulianoB-1/A526B-TG-Source" and .private==true and .permissions.push==true'
+          # Do not run anything from the archived source with this credential.
+          # Use an askpass helper rather than embedding the token in a URL.
+          helper="$(mktemp)"
+          trap 'rm -f "$helper"' EXIT
+          cat > "$helper" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$TG_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 700 "$helper"
+          export GIT_ASKPASS="$helper" GIT_TERMINAL_PROMPT=0
+          cd unpack/touchgrass-a52xq
+          remote=https://github.com/GiulianoB-1/A526B-TG-Source.git
+          refs="$(git ls-remote "$remote")"
+          test -z "$refs" || { echo "::error::Destination not empty; refusing import"; exit 1; }
+          git -c push.default=nothing push "$remote" HEAD:refs/heads/main
+          actual="$(git ls-remote "$remote" refs/heads/main | awk '{print $1}')"
+          expected="$(git rev-parse HEAD)"
+          test "$actual" = "$expected"
+          echo "Imported unverified P171 candidate: $actual"
+          echo "No baseline tag, no build and no flash."
