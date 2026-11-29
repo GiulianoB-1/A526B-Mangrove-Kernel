@@ -1266,6 +1266,46 @@ jobs:
           restore-keys: |
             a52xq-thinlto-link-r596125-p161-zram-multicomp-zstd-${{ runner.os }}-
             a52xq-thinlto-link-r596125-
+      - name: Recover pinned historical SUSFS dependency and verify original AutoFDO
+        run: |
+          set -Eeuo pipefail
+          test "$A52_AUTOFDO_PROFILE_SHA" = c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891
+          test "$(sha256sum "$CLANG_AUTOFDO_PROFILE" | awk '{print $1}')" = "$A52_AUTOFDO_PROFILE_SHA"
+          # The original ShirkNeko repository is no longer accessible.
+          # This mirror retains the original annotated upstream tag.
+          # Only the retrieval URL changes; enforce the tag object and commit.
+          mirror=https://github.com/ndrancs/ShirkNeko_susfs4ksu.git
+          tag=1.4.2-kernel-4.19
+          tag_sha=a71274906909c18578c98387cd6faf6600d137e9
+          commit=1a6c90d9a45321bcc5c645720e21a28c36548f83
+          refs="$(git ls-remote "$mirror" "refs/tags/$tag" "refs/tags/$tag^{}")"
+          printf '%s\n' "$refs"
+          test "$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref {print $1}')" = "$tag_sha"
+          test "$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag^{}" '$2 == ref {print $1}')" = "$commit"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("sources.lock")
+          s = p.read_text()
+          old = "SUSFS_REPO=https://github.com/ShirkNeko/susfs4ksu.git"
+          assert s.count(old) == 1
+          assert "SUSFS_TAG=1.4.2-kernel-4.19" in s
+          p.write_text(s.replace(old, "SUSFS_REPO=https://github.com/ndrancs/ShirkNeko_susfs4ksu.git"))
+          p = Path("scripts/08_build_resukisu_safe_checkpoint.sh")
+          s = p.read_text()
+          old = 'git -C "$SUSFS_DIR" checkout --quiet --detach FETCH_HEAD\n'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, old + 'test "$(git -C "$SUSFS_DIR" rev-parse HEAD)" = 1a6c90d9a45321bcc5c645720e21a28c36548f83 || fail "SUSFS recovery commit mismatch"\n'))
+          PY
+          {
+            echo "original_remote=https://github.com/ShirkNeko/susfs4ksu.git"
+            echo "mirror=$mirror"
+            echo "tag=$tag"
+            echo "tag_object=$tag_sha"
+            echo "commit=$commit"
+            echo "profile_sha256=$A52_AUTOFDO_PROFILE_SHA"
+            echo "historical_dependency_equivalence=UPSTREAM_TAG_MATCH_ORIGINAL_REMOTE_UNAVAILABLE"
+          } > artifacts/tg-recovery-susfs-provenance.txt
+
       - name: Build integrated kernel
         if: steps.p159_built_cache.outputs.cache-hit != 'true'
         run: |
