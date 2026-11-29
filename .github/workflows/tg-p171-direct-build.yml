@@ -68,7 +68,11 @@ jobs:
             a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb "$K/.tg-recovery/final.config" \
             c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891 "$K/.tg-recovery/a52xq.autofdo" | sha256sum -c -
           # Only restore the excluded toolchain subtree; never reconstruct source.
-          tar --zstd -xf candidate/p171-applied-source.tar.zst -C workspace --wildcards 'touchgrass-a52xq/toolchain' 'touchgrass-a52xq/toolchain/*'
+          # GNU tar selects descendants recursively for an exact directory operand.
+          # A second wildcard operand is redundant and fails when already extracted.
+          tar --zstd -xf candidate/p171-applied-source.tar.zst -C workspace touchgrass-a52xq/toolchain
+          test -x "$K/toolchain/toolchains-gcc-10.3.0/bin/aarch64-buildroot-linux-gnu-gcc"
+          test -x "$K/toolchain/clang/host/linux-x86/clang-r383902/bin/clang"
           python3 - "$K" <<'PY' | tee artifacts/source-closure.txt
           import hashlib,json,os,pathlib,sys
           root=pathlib.Path(sys.argv[1])
