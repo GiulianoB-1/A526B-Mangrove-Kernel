@@ -95,6 +95,11 @@ jobs:
           git config core.autocrlf false
           git config core.filemode true
           git config core.symlinks true
+          # The archived source is a byte-exact snapshot. In particular,
+          # KernelSU/manager/gradlew.bat must not undergo EOL normalization.
+          # Local info/attributes has highest precedence and is not committed.
+          printf '%s\n' '* -text -eol -crlf -filter -ident -working-tree-encoding' > .git/info/attributes
+          git check-attr text eol crlf filter ident working-tree-encoding -- KernelSU/manager/gradlew.bat
           # Refuse any private PEM key before staging; public certificates are fine.
           if grep -rlE -- '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----' certs/ 2>/dev/null; then
             echo "::error::Private key material in certs; review before import"
@@ -130,6 +135,10 @@ jobs:
           PY
           git commit -qm "Import P171 BakaSU AutoFDO v2 reconstructed source candidate (unverified, no flash)"
           git fsck --full
+          # Verify committed tree and index agree exactly; the preceding gate
+          # compares the index against the independently pinned archive manifest.
+          git diff --cached --exit-code HEAD --
+          git diff --exit-code HEAD --
           git rev-parse HEAD | tee ../../import-commit.txt
           git ls-tree -r HEAD | wc -l
           git count-objects -vH
