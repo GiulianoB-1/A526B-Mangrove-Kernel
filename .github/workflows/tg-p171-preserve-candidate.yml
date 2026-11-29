@@ -86,13 +86,13 @@ jobs:
           retention-days: 90
       - name: Preserve candidate in unpublished draft using repository release credential
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT }}
+          GH_TOKEN: ${{ secrets.TG_RECOVERY_PAT }}
         run: |
           set -Eeuo pipefail
-          # Use the existing source-migration credential for release creation only.
+          # Use the dedicated TG recovery credential for release creation only.
           # The built-in job token returned HTTP 403 even with contents: write.
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::SOURCE_REPO_PAT is missing. Configure an Actions secret with Contents: read/write access to this repository."
+            echo "::error::TG_RECOVERY_PAT is missing. Configure an Actions secret with Contents: read/write access to this repository."
             exit 1
           fi
           gh api "repos/$GH_REPO" --jq '.full_name'
