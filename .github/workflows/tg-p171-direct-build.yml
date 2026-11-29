@@ -1,0 +1,216 @@
+name: TG P171 direct-source rebuild and comparison (NO FLASH)
+on:
+  push:
+    branches:
+      - recovery/tg-p171-bakasu-source
+    paths:
+      - .github/workflows/tg-p171-direct-build.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+env:
+  TG_SHA: 92f8a33cd07a53e0ad1680003ed0718d955a7c3b
+  AOSP_CLANG_COMMIT: 9344e2cd672890d122f7b637885abe6e91758eef
+  BAKASU_SHA: 239e1e8871b8fcd51a6e5b3002e0ba522fdd99fb
+jobs:
+  direct:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git curl xz-utils zip unzip make gcc g++ bc bison flex ccache patch libssl-dev libelf-dev python3 rsync cpio lz4 binutils file tar zstd
+      - name: Fetch exact private source commit without checkout filters
+        env:
+          TG_TOKEN: ${{ secrets.TG_RECOVERY_PAT }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$TG_TOKEN"
+          mkdir -p workspace/touchgrass-a52xq
+          K=workspace/touchgrass-a52xq
+          git -C "$K" init -q
+          git -C "$K" config core.autocrlf false
+          git -C "$K" config core.filemode true
+          printf '%s\n' '* -text -eol -crlf -filter -ident -working-tree-encoding' > "$K/.git/info/attributes"
+          helper="$(mktemp)"
+          trap 'rm -f "$helper"' EXIT
+          cat > "$helper" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$TG_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 700 "$helper"
+          GIT_ASKPASS="$helper" GIT_TERMINAL_PROMPT=0 git -C "$K" fetch --depth=1 https://github.com/GiulianoB-1/A526B-TG-Source.git "$TG_SHA"
+          git -C "$K" checkout -q --detach "$TG_SHA"
+          test "$(git -C "$K" rev-parse HEAD)" = "$TG_SHA"
+      - name: Retrieve pinned complete archive and comparison files
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-RECOVERY-CANDIDATE-46279416294
+          run-id: 46279416294
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Restore only excluded toolchains and verify complete source closure
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq
+          mkdir -p artifacts .profiles .thinlto-link-cache
+          (cd candidate; sha256sum -c SHA256SUMS)
+          printf '%s  %s\n' \
+            4c8a3b3bcd855f048dcc98fad85b47995180cf729e5ecea52044e45e76b5dccd candidate/p171-applied-source.tar.zst \
+            e9746c14a378d0924a865025290358a805d9627e0404c0a3fc1e09e92aed92f1 "$K/.tg-recovery/source-file-manifest.jsonl" \
+            a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb "$K/.tg-recovery/final.config" \
+            c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891 "$K/.tg-recovery/a52xq.autofdo" | sha256sum -c -
+          # Only restore the excluded toolchain subtree; never reconstruct source.
+          tar --zstd -xf candidate/p171-applied-source.tar.zst -C workspace --wildcards 'touchgrass-a52xq/toolchain' 'touchgrass-a52xq/toolchain/*'
+          python3 - "$K" <<'PY' | tee artifacts/source-closure.txt
+          import hashlib,json,os,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          rows=[json.loads(l) for l in (root/".tg-recovery/source-file-manifest.jsonl").read_text().splitlines()]
+          expected={r["path"]:r for r in rows}
+          actual=set()
+          for dp,dirs,files in os.walk(root,followlinks=False):
+              if pathlib.Path(dp)==root:
+                  dirs[:]=[d for d in dirs if d not in (".git",".tg-recovery")]
+              for n in dirs+files:
+                  p=pathlib.Path(dp)/n
+                  if p.is_symlink() or p.is_file():
+                      actual.add(p.relative_to(root).as_posix())
+          assert actual==set(expected), f"Missing: {list(set(expected)-actual)[:20]}; unexpected: {list(actual-set(expected))[:20]}"
+          for name,r in expected.items():
+              p=root/name
+              if r["mode"]=="120000":
+                  assert p.is_symlink(),name
+                  data=os.fsencode(os.readlink(p))
+              else:
+                  assert p.is_file() and not p.is_symlink(),name
+                  assert ("100755" if p.stat().st_mode & 0o111 else "100644")==r["mode"],name
+                  data=p.read_bytes()
+              assert hashlib.sha256(data).hexdigest()==r["sha256"],name
+          print(f"Verified {len(rows)} original archive entries from Git checkout plus toolchain subtree")
+          PY
+          cp "$K/.tg-recovery/a52xq.autofdo" .profiles/a52xq.autofdo
+      - name: Restore authentic BakaSU Git metadata only
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq/KernelSU
+          git -C "$K" init -q
+          git -C "$K" config core.autocrlf false
+          git -C "$K" remote add origin https://github.com/Baka-SU/BakaSU.git
+          git -C "$K" fetch --tags origin "$BAKASU_SHA"
+          # Mixed reset restores only the historical index and HEAD, not source.
+          git -C "$K" reset --mixed "$BAKASU_SHA"
+          # Detach HEAD without checking out any source bytes.
+          git -C "$K" update-ref --no-deref HEAD "$BAKASU_SHA"
+          test "$(git -C "$K" rev-parse HEAD)" = "$BAKASU_SHA"
+          test "$(git -C "$K" describe --tags --exact-match)" = v4.2.0-rc3
+          test "$((30000 + $(git -C "$K" rev-list --count HEAD) + 700))" = 35171
+          if git -C "$K" diff-index --quiet HEAD; then
+            echo "::error::Expected historically dirty BakaSU integration"
+            exit 1
+          fi
+          # Re-check source after metadata restore, including every BakaSU file.
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          root=pathlib.Path("workspace/touchgrass-a52xq")
+          rows=[json.loads(l) for l in (root/".tg-recovery/source-file-manifest.jsonl").read_text().splitlines()]
+          for r in rows:
+              if not r["path"].startswith("KernelSU/"): continue
+              p=root/r["path"]
+              data=os.fsencode(os.readlink(p)) if r["mode"]=="120000" else p.read_bytes()
+              assert hashlib.sha256(data).hexdigest()==r["sha256"],r["path"]
+          print("BakaSU source bytes unchanged; historical version metadata restored.")
+          PY
+      - name: Restore pinned Clang toolchain cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .toolchains/aosp-clang
+          key: a52xq-aosp-clang-r596125-${{ runner.os }}-${{ env.AOSP_CLANG_COMMIT }}-v1
+      - name: Install exact Clang 22 revision
+        run: |
+          set -Eeuo pipefail
+          T=.toolchains/aosp-clang
+          if ! test -x "$T/clang-r596125/bin/clang" || ! test "$(git -C "$T" rev-parse HEAD 2>/dev/null || true)" = "$AOSP_CLANG_COMMIT"; then
+            rm -rf "$T"
+            git init -q "$T"
+            git -C "$T" remote add origin https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+            git -C "$T" sparse-checkout init --cone
+            git -C "$T" sparse-checkout set clang-r596125
+            for n in 1 2 3 4; do
+              if git -C "$T" -c protocol.version=2 fetch --depth=1 --filter=blob:none origin "$AOSP_CLANG_COMMIT"; then break; fi
+              test "$n" -lt 4; sleep 15
+            done
+            for n in 1 2 3 4; do
+              if git -C "$T" checkout --force --quiet --detach "$AOSP_CLANG_COMMIT" && test -x "$T/clang-r596125/bin/clang"; then break; fi
+              test "$n" -lt 4; sleep 15
+            done
+          fi
+          test "$(git -C "$T" rev-parse HEAD)" = "$AOSP_CLANG_COMMIT"
+          "$T/clang-r596125/bin/clang" --version | tee artifacts/compiler.txt
+          grep -Fq r596125 artifacts/compiler.txt
+          grep -Fq de03d430485c884861198b25459851f429cbdbad artifacts/compiler.txt
+      - name: Run historical BakaSU manual-hook audit
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/GiulianoB-1/A526B-Mangrove-Kernel/743b3b2bda86f50e6fc08fb6b90775bb0e61406b/scripts/171_audit_touchgrass_bakasu_hook_abi.py -o /tmp/audit.py
+          python3 /tmp/audit.py workspace/touchgrass-a52xq | tee artifacts/bakasu-hook-audit.txt
+      - name: Rebuild directly from imported commit (no patch generators)
+        run: |
+          set -Eeuo pipefail
+          K="$GITHUB_WORKSPACE/workspace/touchgrass-a52xq"
+          B="$GITHUB_WORKSPACE/.toolchains/aosp-clang/clang-r596125/bin"
+          export ARCH=arm64 PROJECT_NAME=a52xq CONFIG_DRV_BUILD_IN=Y
+          export PATH="$K/toolchain/toolchains-gcc-10.3.0/bin:$B:$PATH"
+          export CROSS_COMPILE="$K/toolchain/toolchains-gcc-10.3.0/bin/aarch64-buildroot-linux-gnu-"
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CC="$B/clang" KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y
+          export CLANG_AUTOFDO_PROFILE="$GITHUB_WORKSPACE/.profiles/a52xq.autofdo"
+          export A52_THINLTO_CACHE_DIR="$GITHUB_WORKSPACE/.thinlto-link-cache"
+          args=( -C "$K" O="$K/out" DTC_EXT="$K/tools/dtc" CONFIG_BUILD_ARM64_DT_OVERLAY=y LD="$B/ld.lld" KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y )
+          mkdir -p "$K/out"
+          make "${args[@]}" a52xq_defconfig 2>&1 | tee artifacts/defconfig.log
+          make "${args[@]}" -j4 2>&1 | tee artifacts/direct-build.log
+          grep -Fq 'BakaSU version code: 35171' artifacts/direct-build.log
+          grep -Fq 'v4.2.0-rc3-239e1e88-dirty@BakaSU' artifacts/direct-build.log
+          grep -Eq 'LTO[[:space:]]+vmlinux[.]o' artifacts/direct-build.log
+          for config in KSU KSU_MANUAL_HOOK KSU_SUSFS AUTOFDO_CLANG THINLTO FUSE_PASSTHROUGH; do
+            grep -Fxq "CONFIG_${config}=y" "$K/out/.config"
+          done
+          test -s "$K/out/arch/arm64/boot/Image"
+          test -s "$K/out/vmlinux"
+          cp "$K/out/.config" artifacts/direct.config
+          cp "$K/out/System.map" artifacts/direct.System.map
+          sha256sum "$K/out/arch/arm64/boot/Image" "$K/out/vmlinux" | tee artifacts/direct-binary.sha256
+      - name: Compare reference configuration and recovered binary evidence
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq
+          python3 - <<'PY' | tee artifacts/comparison.txt
+          import hashlib,pathlib
+          def sha(p): return hashlib.file_digest(open(p,"rb"),"sha256").hexdigest() if hasattr(hashlib,"file_digest") else hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+          def norm(p): return sorted(x for x in pathlib.Path(p).read_text().splitlines() if x.startswith("CONFIG_") or (x.startswith("# CONFIG_") and x.endswith(" is not set")))
+          out=pathlib.Path("workspace/touchgrass-a52xq/out")
+          reference=pathlib.Path("candidate")
+          checks=[(".config","final.config"),("System.map","System.map"),("arch/arm64/boot/Image","Image.candidate"),("vmlinux","vmlinux.candidate")]
+          for a,b in checks:
+              s=sha(out/a); t=sha(reference/b)
+              print(f"{a}: {'MATCH' if s==t else 'DIFF'} direct={s} recovered={t}")
+          assert norm(out/".config")==norm(reference/"final.config"),"Normalized config differs"
+          print("normalized_config=MATCH")
+          print("source_equivalence_to_original=NOT_PROVEN")
+          print("flash_authorization=NO")
+          PY
+      - name: Upload direct-build evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P171-DIRECT-BUILD-AUDIT
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 90
