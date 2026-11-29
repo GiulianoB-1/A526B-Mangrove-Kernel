@@ -278,6 +278,107 @@ jobs:
           print("source_equivalence_to_original=NOT_PROVEN")
           print("flash_authorization=NO")
           PY
+      - name: Classify changed AArch64 instruction words and module metadata
+        run: |
+          set -Eeuo pipefail
+          /usr/bin/python3 - <<'PY' | tee artifacts/instruction-diff.txt
+          from elftools.elf.elffile import ELFFile
+          from collections import Counter, defaultdict
+          import bisect, hashlib, json, re, struct
+          from pathlib import Path
+          paths=["candidate/vmlinux.candidate","workspace/touchgrass-a52xq/out/vmlinux"]
+          handles=[open(p,"rb") for p in paths]
+          elfs=[ELFFile(f) for f in handles]
+          def norm(n): return re.sub(r"\.llvm\.\d+",".llvm.HASH",n)
+          def syms(e):
+              byaddr=defaultdict(set)
+              for s in e.get_section_by_name(".symtab").iter_symbols():
+                  if isinstance(s["st_shndx"],int) and s.name:
+                      byaddr[s["st_value"]].add(norm(s.name))
+              return byaddr, sorted(byaddr)
+          symbols=[syms(e) for e in elfs]
+          def target(i,addr):
+              byaddr,keys=symbols[i]
+              k=bisect.bisect_right(keys,addr)-1
+              if k<0: return None
+              base=keys[k]
+              return sorted(byaddr[base]),addr-base
+          def signed(x,n): return (x^(1<<(n-1)))-(1<<(n-1))
+          def classify(w,pc):
+              # Explicit opcode masks. An immediate-only change is a candidate
+              # relocation, not proof of identical semantics.
+              if w & 0x9f000000 in (0x10000000,0x90000000):
+                  imm=signed(((w>>5)&0x7ffff)<<2|((w>>29)&3),21)
+                  page=bool(w&0x80000000)
+                  return ("ADRP" if page else "ADR",w&0x9f00001f,((pc&~4095)+(imm<<12)) if page else pc+imm)
+              if w&0x7c000000==0x14000000:
+                  return ("B/BL",w&0xfc000000,pc+(signed(w&0x3ffffff,26)<<2))
+              if w&0xff000010==0x54000000 or w&0x7e000000==0x34000000:
+                  return ("conditional/CB",w&~0x00ffffe0,pc+(signed((w>>5)&0x7ffff,19)<<2))
+              if w&0x7e000000==0x36000000:
+                  return ("TB",w&~0x0007ffe0,pc+(signed((w>>5)&0x3fff,14)<<2))
+              if w&0x3b000000==0x18000000:
+                  return ("literal load",w&~0x00ffffe0,pc+(signed((w>>5)&0x7ffff,19)<<2))
+              if w&0x1f000000==0x11000000:
+                  return ("ADD/SUB immediate",w&~0x003ffc00,None)
+              if w&0x3b000000==0x39000000:
+                  return ("load/store unsigned offset",w&~0x003ffc00,None)
+              return ("other",w,None)
+          report={}
+          for name in [".text",".init.text",".exit.text",".head.text"]:
+              a,b=[e.get_section_by_name(name) for e in elfs]
+              if a is None or b is None or a["sh_addr"]!=b["sh_addr"] or a["sh_size"]!=b["sh_size"] or a["sh_size"]%4:
+                  report[name]={"status":"layout mismatch or not word-aligned"}
+                  continue
+              count=Counter()
+              samples=defaultdict(list)
+              base=a["sh_addr"]
+              for n,(x,y) in enumerate(zip(struct.iter_unpack("<I",a.data()),struct.iter_unpack("<I",b.data()))):
+                  x,y=x[0],y[0]
+                  if x==y: continue
+                  pc=base+4*n
+                  k,l,t=classify(x,pc); k2,l2,t2=classify(y,pc)
+                  if k!="other" and k==k2 and l==l2:
+                      group=k+" immediate-only"
+                      if t is not None and k!="ADRP":
+                          q,r=target(0,t),target(1,t2)
+                          if q==r and q is not None:
+                              group+=" same nearest symbol+offset"
+                          else: group+=" target unresolved/different"
+                  else: group="other word change"
+                  count[group]+=1
+                  if len(samples[group])<12:
+                      samples[group].append({"pc":hex(pc),"recovered_word":hex(x),"direct_word":hex(y),"recovered_target":None if t is None else hex(t),"direct_target":None if t2 is None else hex(t2)})
+              report[name]={"changed_words":sum(count.values()),"classification":dict(count),"samples":dict(samples)}
+              print(name,json.dumps(report[name],sort_keys=True))
+          for label,e in zip(["recovered","direct"],elfs):
+              table=e.get_section_by_name(".symtab")
+              found={s.name:s["st_value"] for s in table.iter_symbols() if s.name in ("__start___modver","__stop___modver","__start_rodata","__end_rodata","kallsyms_offsets","kallsyms_names","kallsyms_markers","kallsyms_token_table","kallsyms_token_index")}
+              start,stop=found["__start___modver"],found["__stop___modver"]
+              assert (stop-start)%8==0
+              print(label,"registered_modver_entries",(stop-start)//8,"boundaries",json.dumps({k:hex(v) for k,v in found.items()},sort_keys=True))
+          Path("artifacts/instruction-diff.json").write_text(json.dumps(report,indent=2)+"\n")
+          print("Immediate-only counts are diagnostic, not semantic equivalence.")
+          print("flash_authorization=NO")
+          PY
+      - name: Preserve direct comparison binaries for offline audit (not flashable)
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq/out
+          mkdir -p comparison-binaries
+          cp "$K/vmlinux" comparison-binaries/vmlinux.direct
+          cp "$K/arch/arm64/boot/Image" comparison-binaries/Image.direct
+          cp "$K/System.map" "$K/.config" comparison-binaries/
+          (cd comparison-binaries; sha256sum vmlinux.direct Image.direct System.map .config > SHA256SUMS)
+          printf 'classification=UNVERIFIED_COMPARISON_ONLY\nflash_authorization=NO\n' > comparison-binaries/STATUS.txt
+      - name: Upload comparison binaries (NO FLASH)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P171-DIRECT-COMPARISON-BINARIES-NO-FLASH
+          path: comparison-binaries/
+          include-hidden-files: true
+          retention-days: 90
+          if-no-files-found: error
       - name: Upload direct-build evidence only
         if: always()
         uses: actions/upload-artifact@v4
