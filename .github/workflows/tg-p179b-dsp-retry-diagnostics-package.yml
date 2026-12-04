@@ -1,0 +1,578 @@
+name: TG P179b approved DSP retries and QMP/PIL diagnostics (NO FLASH)
+on:
+  push:
+    branches:
+      - recovery/tg-p171-bakasu-source
+    paths:
+      - .github/workflows/tg-p179b-dsp-retry-diagnostics-package.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+env:
+  TG_SHA: 42382c1a69532d5f78602f51ff5b32eda2fecffc
+  TG_PARENT: 79e294896d0ddab9858830c0371379981600ea61
+  TG_BASE: 62f791432564cd096ce15fe6937d85ba2008c48e
+  TG_CASS: 5057e13889c7eb048ea39412e48a7aeba977c3ab
+  TG_LOCK: 741766b87886d979414b15b061b4514bd2fe149c
+  AOSP_CLANG_COMMIT: 9344e2cd672890d122f7b637885abe6e91758eef
+  BAKASU_SHA: 239e1e8871b8fcd51a6e5b3002e0ba522fdd99fb
+jobs:
+  direct:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git curl xz-utils zip unzip make gcc g++ bc bison flex ccache patch libssl-dev libelf-dev python3 rsync cpio lz4 binutils file tar zstd
+      - name: Fetch exact private source commit without checkout filters
+        env:
+          TG_TOKEN: ${{ secrets.TG_RECOVERY_PAT }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$TG_TOKEN"
+          mkdir -p workspace/touchgrass-a52xq
+          K=workspace/touchgrass-a52xq
+          git -C "$K" init -q
+          git -C "$K" config core.autocrlf false
+          git -C "$K" config core.filemode true
+          printf '%s\n' '* -text -eol -crlf -filter -ident -working-tree-encoding' > "$K/.git/info/attributes"
+          helper="$(mktemp)"
+          trap 'rm -f "$helper"' EXIT
+          cat > "$helper" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$TG_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 700 "$helper"
+          GIT_ASKPASS="$helper" GIT_TERMINAL_PROMPT=0 git -C "$K" fetch --depth=1 https://github.com/GiulianoB-1/A526B-TG-Source.git "$TG_SHA" "$TG_PARENT" "$TG_BASE" "$TG_CASS" "$TG_LOCK"
+          git -C "$K" checkout -q --detach "$TG_SHA"
+          test "$(git -C "$K" rev-parse HEAD)" = "$TG_SHA"
+          mkdir -p artifacts
+          python3 - "$K" <<'PY' | tee artifacts/p179b-source-delta.txt
+          import os,subprocess,sys
+          root=sys.argv[1]
+          base,parent,head,cass,lock=(os.environ[k] for k in ("TG_BASE","TG_PARENT","TG_SHA","TG_CASS","TG_LOCK"))
+          def git(*args):
+              return subprocess.check_output(["git","-C",root,*args])
+          def blob(ref,path):
+              return git("rev-parse",ref+":"+path).decode().strip()
+          def mode(ref,path):
+              return git("ls-tree",ref,"--",path).decode().split()[0]
+          # Exact Claude-reviewed source, not a reconstructed patch.
+          headers=git("cat-file","-p",head).decode().split("\n\n",1)[0].splitlines()
+          assert [x for x in headers if x.startswith("parent ")]==["parent "+parent]
+          expected={
+              "techpack/audio/dsp/adsp-loader.c":("0f3ddff534f9a2813ca905c01838e9dac2d96195","1fcd7df423d9324eadf65617695fc790aa669b5b"),
+              "drivers/soc/qcom/qdsp6v2/cdsp-loader.c":("7b4cc012e8887daecccd87d3838a7a25ededca05","9ef63a96d36ed22b9efe68cb2099964b00df0e4e"),
+              "drivers/mailbox/msm_qmp.c":("726f65677b5b13f98dd4a6ed947cb690c2c1b8d6","1753da5df5c395c57f81e96d10faf3a157797d96"),
+              "drivers/soc/qcom/subsys-pil-tz.c":("b9517a81a7317a8917e565648c2ead69da20a3e1","4f7fede47bc434e78e216692b5d032f69423568f"),
+          }
+          assert set(git("diff","--name-status",parent,head).decode().splitlines())=={"M\t"+p for p in expected}
+          for p,(old,new) in expected.items():
+              assert blob(parent,p)==old and blob(head,p)==new,p
+              assert mode(head,p)=="100644" and mode(parent,p) in ("100755","100644"),p
+              print("PASS pinned before/after blobs",p,old,new,mode(parent,p),mode(head,p))
+          sysfs="sound/soc/samsung/sec_audio_sysfs.c"
+          assert blob(parent,sysfs)==blob(head,sysfs)=="6ac9d3e46d98d5e76ffb4a5d9f70bc8f9c242779"
+          assert set(git("diff","--name-status",base,head).decode().splitlines())=={"M\t"+p for p in set(expected)|{sysfs}}
+          u="drivers/usb/dwc3/dwc3-msm.c"
+          assert blob(base,u)==blob(head,u)=="05e89d33b7d9cc5f0c7f43bba6c0ecd2f01d77dc"
+          assert blob(cass,"kernel/sched/cass.c")==blob(head,"kernel/sched/cass.c")=="2eeab3f243aa6ba24eaf23a3d191edbf6b26329b"
+          assert blob(lock,"mm/vmscan.c")==blob(head,"mm/vmscan.c")=="21ddde010b0c963f41f8be3fba16c5790580c6c3"
+          for p in ("kernel/sched/fair.c","drivers/scsi/ufs/ufshcd.c"):
+              assert blob(base,p)==blob(head,p),p
+          print("PASS exact P179a parent and four approved P179b files; no P176a/P177")
+          PY
+          git -C "$K" diff --no-ext-diff "$TG_PARENT" "$TG_SHA" | tee artifacts/p179b-full.diff
+      - name: Retrieve pinned complete archive and comparison files
+        uses: actions/download-artifact@v4
+        with:
+          name: TG-P171-RECOVERY-CANDIDATE-46279416294
+          run-id: 46279416294
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Restore only excluded toolchains and verify complete source closure
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq
+          mkdir -p artifacts .profiles .thinlto-link-cache
+          (cd candidate; sha256sum -c SHA256SUMS)
+          printf '%s  %s\n' \
+            4c8a3b3bcd855f048dcc98fad85b47995180cf729e5ecea52044e45e76b5dccd candidate/p171-applied-source.tar.zst \
+            e9746c14a378d0924a865025290358a805d9627e0404c0a3fc1e09e92aed92f1 "$K/.tg-recovery/source-file-manifest.jsonl" \
+            a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb "$K/.tg-recovery/final.config" \
+            c36d40e7e75a07cf3bfcee0e20c4e804f21a24978a256c09e145ee8f2d737891 "$K/.tg-recovery/a52xq.autofdo" | sha256sum -c -
+          # Only restore the excluded toolchain subtree; never reconstruct source.
+          # GNU tar selects descendants recursively for an exact directory operand.
+          # A second wildcard operand is redundant and fails when already extracted.
+          tar --zstd -xf candidate/p171-applied-source.tar.zst -C workspace touchgrass-a52xq/toolchain
+          test -x "$K/toolchain/toolchains-gcc-10.3.0/bin/aarch64-buildroot-linux-gnu-gcc"
+          test -x "$K/toolchain/clang/host/linux-x86/clang-r383902/bin/clang"
+          python3 - "$K" <<'PY' | tee artifacts/source-closure.txt
+          import hashlib,json,os,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          rows=[json.loads(l) for l in (root/".tg-recovery/source-file-manifest.jsonl").read_text().splitlines()]
+          expected={r["path"]:r for r in rows}
+          # Preserve five exact P173b FUSE blobs, approved P175b and MGLRU lock.
+          # All other entries must match the P171 archive.
+          allowed={
+              "kernel/sched/cass.c":"2eeab3f243aa6ba24eaf23a3d191edbf6b26329b",
+              "mm/vmscan.c":"21ddde010b0c963f41f8be3fba16c5790580c6c3",
+              "drivers/usb/dwc3/dwc3-msm.c":"05e89d33b7d9cc5f0c7f43bba6c0ecd2f01d77dc",
+              "sound/soc/samsung/sec_audio_sysfs.c":"6ac9d3e46d98d5e76ffb4a5d9f70bc8f9c242779",
+              "techpack/audio/dsp/adsp-loader.c":"1fcd7df423d9324eadf65617695fc790aa669b5b",
+              "drivers/soc/qcom/qdsp6v2/cdsp-loader.c":"9ef63a96d36ed22b9efe68cb2099964b00df0e4e",
+              "drivers/mailbox/msm_qmp.c":"1753da5df5c395c57f81e96d10faf3a157797d96",
+              "drivers/soc/qcom/subsys-pil-tz.c":"4f7fede47bc434e78e216692b5d032f69423568f",
+              "fs/fuse/backing.c":"24a80c7cd38c71fb8452a92061cb17fbc590d9ce",
+              "fs/fuse/dir.c":"72030027b58f1f90e9dc41ce0e6ab8c33371df6d",
+              "fs/fuse/file.c":"77501c85b8a1710327cdd795680ac49c92b0e5df",
+              "fs/fuse/fuse_i.h":"4585f03b2362f7ffce887e830f5a635b02d8c96b",
+              "fs/fuse/passthrough.c":"506118eba8d901890dea632d1675836c27897f37",
+          }
+          assert set(allowed)<=set(expected)
+          seen=set()
+          actual=set()
+          for dp,dirs,files in os.walk(root,followlinks=False):
+              if pathlib.Path(dp)==root:
+                  dirs[:]=[d for d in dirs if d not in (".git",".tg-recovery")]
+              for n in dirs+files:
+                  p=pathlib.Path(dp)/n
+                  if p.is_symlink() or p.is_file():
+                      actual.add(p.relative_to(root).as_posix())
+          assert actual==set(expected), f"Missing: {list(set(expected)-actual)[:20]}; unexpected: {list(actual-set(expected))[:20]}"
+          for name,r in expected.items():
+              p=root/name
+              if r["mode"]=="120000":
+                  assert p.is_symlink(),name
+                  data=os.fsencode(os.readlink(p))
+              else:
+                  assert p.is_file() and not p.is_symlink(),name
+                  mode_overrides={
+                          "techpack/audio/dsp/adsp-loader.c",
+                          "drivers/soc/qcom/qdsp6v2/cdsp-loader.c",
+                          "drivers/mailbox/msm_qmp.c",
+                          "drivers/soc/qcom/subsys-pil-tz.c",
+                      }
+                      assert ("100755" if p.stat().st_mode & 0o111 else "100644")==("100644" if name in mode_overrides else r["mode"]),name
+                  data=p.read_bytes()
+              digest=hashlib.sha256(data).hexdigest()
+              if name in allowed:
+                  assert digest!=r["sha256"],name
+                  assert hashlib.sha1(f"blob {len(data)}\0".encode()+data).hexdigest()==allowed[name],name
+                  seen.add(name)
+              else:
+                  assert digest==r["sha256"],name
+          assert seen==set(allowed)
+          print(f"Verified {len(rows)-len(allowed)} unchanged archive entries and {len(allowed)} pinned FUSE/CASS/MGLRU files")
+          PY
+          cp "$K/.tg-recovery/a52xq.autofdo" .profiles/a52xq.autofdo
+      - name: Check CASS slot ownership transition
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY' | tee artifacts/cass-slot-test.txt
+          from pathlib import Path
+          src=Path("workspace/touchgrass-a52xq/kernel/sched/cass.c").read_text()
+          assert src.count("if (best == curr ||")==1
+          assert "if (!have_candidate ||" not in src
+          assert src.count("if (!have_candidate)")==1
+          assert src.count("cidx ^= 1;")==1
+          assert src.count("if (!has_idle)\n                    best = curr;")==1
+          # Model only slot ownership and the idle transition. A simplified
+          # strict ranking stands in for cass_cpu_better; not a WALT benchmark.
+          def select(cpus, fixed):
+              slots=[None,None]; best=0; cidx=0; have=False; idle_seen=False
+              for cpu,idle,rank in cpus:
+                  slots[cidx]=(cpu,rank)
+                  if idle:
+                      if not idle_seen: best=cidx
+                      idle_seen=True
+                  elif idle_seen:
+                      continue
+                  if ((best==cidx) if fixed else (not have)) or slots[cidx][1]>slots[best][1]:
+                      best=cidx; have=True; cidx^=1
+                  if fixed and have:
+                      assert best!=cidx
+              return slots[best][0] if have else -1
+          cases=[
+              ("first idle after busy",[(0,False,100),(1,True,80),(6,True,20),(7,True,10)],1),
+              ("all idle",[(0,True,80),(1,True,50),(7,True,10)],0),
+              ("better later idle",[(0,False,100),(1,True,20),(6,True,80),(7,True,10)],6),
+              ("busy only",[(0,False,10),(1,False,80),(2,False,20)],1),
+              ("no eligible candidates",[],-1),
+          ]
+          for name,cpus,expected in cases:
+              actual=select(cpus,True)
+              assert actual==expected,(name,actual,expected)
+              print(f"PASS {name}: fixed={actual}, old={select(cpus,False)}, expected={expected}")
+          assert "if (!queued || cpu != prev_task_cpu)" in src
+          assert "bool queued = task_on_rq_queued(p);" in src
+          assert "int prev_task_cpu = task_cpu(p);" in src
+          assert "READ_ONCE(p->drawing_flag)" in src
+          assert "schedtune_prefer_idle(p)" not in src
+          assert "pr_info_once" not in src
+          print("PASS: slot-transition model and approved CASS source assertions; hardware still unverified")
+          PY
+      - name: Verify MGLRU lock source and default-disabled config
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq
+          grep -Fxq CONFIG_LRU_GEN=y "$K/.tg-recovery/final.config"
+          grep -Fxq '# CONFIG_LRU_GEN_ENABLED is not set' "$K/.tg-recovery/final.config"
+          grep -Fxq '# CONFIG_DEBUG_FS is not set' "$K/.tg-recovery/final.config"
+          python3 - <<'PY' | tee artifacts/mglru-lock-model.txt
+          from pathlib import Path
+          src=Path("workspace/touchgrass-a52xq/mm/vmscan.c").read_text()
+          store=src.split("static ssize_t store_enable(",1)[1].split("static struct kobj_attribute lru_gen_enabled_attr",1)[0]
+          assert store.index("if (caps && !tg_mglru_allowed)") < store.index("for (i = 0; i < NR_LRU_GEN_CAPS; i++)")
+          assert 'str && !strcmp(str, "1")' in src
+          assert "static bool tg_mglru_allowed __ro_after_init;" in src
+          assert "DEFINE_STATIC_KEY_ARRAY_TRUE(lru_gen_caps" not in src
+          for boot in ("", "0", "1", "yes", "invalid"):
+              for caps in (0,1,2,3,4,65535,4294967295):
+                  refused=bool(caps) and boot!="1"
+                  print(f"boot={boot or 'absent'} caps={caps:#x} expected={'EPERM' if refused else 'accepted'}")
+          print("PASS source assertions; table is expected policy, not runtime execution")
+          PY
+      - name: Verify USB publication and pending-state source invariants
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY' | tee artifacts/p179u-usb-model.txt
+          from pathlib import Path
+          s=Path("workspace/touchgrass-a52xq/drivers/usb/dwc3/dwc3-msm.c").read_text()
+          probe=s.split("static int dwc3_msm_probe(struct platform_device *pdev)",1)[1].split("static int dwc3_msm_remove",1)[0]
+          remove=s.split("static int dwc3_msm_remove(struct platform_device *pdev)",1)[1].split("static int dwc3_msm_host_notifier",1)[0]
+          assert "dev_set_drvdata(msm_dwc3, mdwc)" not in probe
+          assert s.count("dev_set_drvdata(msm_dwc3, mdwc)")==1
+          assert "p179u_publish(mdwc, dwc);" in probe
+          assert probe.index("p179u_publish(mdwc, dwc);") > probe.index("mdwc->sm_usb_wq = alloc_ordered_workqueue")
+          assert "p179u_unpublish(mdwc);" in probe
+          assert remove.index("p179u_unpublish(mdwc);") < remove.index("of_platform_depopulate")
+          assert remove.index("cancel_work_sync(&mdwc->resume_work);") < remove.index("of_platform_depopulate")
+          assert "dev_set_drvdata(msm_dwc3, NULL);" in s
+          assert "synchronize_srcu(&p179u_live_srcu);" in s
+          for fn in ("dwc_msm_id_event","dwc_msm_vbus_event","gadget_speed"):
+              body=s.split("int "+fn+"(",1)[1].split("EXPORT_SYMBOL("+fn+");",1)[0]
+              assert "p179u_ready_locked(&dwc)" in body
+              assert "spin_lock_irqsave(&p179u_event_lock, flags)" in body
+          print("PASS source invariants (not a runtime or concurrency proof)")
+          # Abstract last-state-wins model for notifications before publication.
+          pending={}
+          for key,value in (("vbus",True),("id",True),("vbus",False)):
+              pending[key]=value
+          assert pending=={"id":True,"vbus":False}
+          print("PASS pending-state model: latest state retained per signal")
+          PY
+      - name: Verify approved P179a fallback and P179b diagnostic source
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY' | tee artifacts/p179b-audio-source-check.txt
+          import re
+          from pathlib import Path
+          root=Path("workspace/touchgrass-a52xq")
+          s=(root/"sound/soc/samsung/sec_audio_sysfs.c").read_text()
+          assert not re.search(r"\bpanic\s*\(",s)
+          body=s.split("static ssize_t audio_jack_state_show(",1)[1].split("static DEVICE_ATTR(state,",1)[0]
+          for marker in ("int report = 0;", "if (audio_data && audio_data->get_jack_state)", "report = audio_data->get_jack_state();", "dev_err_ratelimited(dev,", r'return snprintf(buf, 4, "%d\n", report);'):
+              assert marker in body,marker
+          for p,prefix,names in (("techpack/audio/dsp/adsp-loader.c","adsp",("modem","adsp")),("drivers/soc/qcom/qdsp6v2/cdsp-loader.c","cdsp",("cdsp",))):
+              src=(root/p).read_text()
+              for marker in ("#define P179B_RETRY_MS 1000", "#define P179B_RETRY_TIMEOUT (60 * HZ)", "rc != -ENODEV && rc != -EPROBE_DEFER", "dev_warn_ratelimited", "retry timeout (60s)", "DEFINE_MUTEX("+prefix+"_lock)", "DECLARE_DELAYED_WORK("+prefix+"_ldr_work", "cancel_delayed_work_sync(&"+prefix+"_ldr_work)", "priv->pil_h = NULL;", "mod_delayed_work(system_wq, &"+prefix+"_ldr_work"):
+                  assert marker in src,(p,marker)
+              for name in names:
+                  assert prefix+'_get_failed(pdev, priv, "'+name+'");' in src,(p,name)
+          q=(root/"drivers/mailbox/msm_qmp.c").read_text()
+          probe=q.split("static int qmp_mbox_probe(",1)[1]
+          assert probe.index("qmp_edge_init(pdev)") < probe.index("p179b_qmp_probe_state(pdev, mdev)") < probe.index("qmp_mbox_init(edge_node, mdev)")
+          assert "res->start != 0xc300000" in q and "memcpy_fromio(&desc, mdev->msgram + offset, sizeof(desc))" in q
+          pil=(root/"drivers/soc/qcom/subsys-pil-tz.c").read_text()
+          assert "test_and_set_bit(index, &p179b_defer_seen[target][kind])" in pil
+          for name in ("P179B_ACTIVE_CLOCK","P179B_PROXY_CLOCK","P179B_ACTIVE_REG","P179B_PROXY_REG","P179B_MAILBOX"):
+              assert name in pil
+          print("PASS approved fallback, retry gates, QMP snapshot and PIL diagnostic source checks; not runtime proof")
+          PY
+      - name: Restore authentic BakaSU Git metadata only
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq/KernelSU
+          git -C "$K" init -q
+          git -C "$K" config core.autocrlf false
+          git -C "$K" remote add origin https://github.com/Baka-SU/BakaSU.git
+          git -C "$K" fetch --tags origin "$BAKASU_SHA"
+          # Mixed reset restores only the historical index and HEAD, not source.
+          git -C "$K" reset --mixed "$BAKASU_SHA"
+          # Detach HEAD without checking out any source bytes.
+          git -C "$K" update-ref --no-deref HEAD "$BAKASU_SHA"
+          test "$(git -C "$K" rev-parse HEAD)" = "$BAKASU_SHA"
+          test "$(git -C "$K" describe --tags --exact-match)" = v4.2.0-rc3
+          test "$((30000 + $(git -C "$K" rev-list --count HEAD) + 700))" = 35171
+          if git -C "$K" diff-index --quiet HEAD; then
+            echo "::error::Expected historically dirty BakaSU integration"
+            exit 1
+          fi
+          # Re-check source after metadata restore, including every BakaSU file.
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          root=pathlib.Path("workspace/touchgrass-a52xq")
+          rows=[json.loads(l) for l in (root/".tg-recovery/source-file-manifest.jsonl").read_text().splitlines()]
+          for r in rows:
+              if not r["path"].startswith("KernelSU/"): continue
+              p=root/r["path"]
+              data=os.fsencode(os.readlink(p)) if r["mode"]=="120000" else p.read_bytes()
+              assert hashlib.sha256(data).hexdigest()==r["sha256"],r["path"]
+          print("BakaSU source bytes unchanged; historical version metadata restored.")
+          PY
+      - name: Restore pinned Clang toolchain cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .toolchains/aosp-clang
+          key: a52xq-aosp-clang-r596125-${{ runner.os }}-${{ env.AOSP_CLANG_COMMIT }}-v1
+      - name: Install exact Clang 22 revision
+        run: |
+          set -Eeuo pipefail
+          T=.toolchains/aosp-clang
+          if ! test -x "$T/clang-r596125/bin/clang" || ! test "$(git -C "$T" rev-parse HEAD 2>/dev/null || true)" = "$AOSP_CLANG_COMMIT"; then
+            rm -rf "$T"
+            git init -q "$T"
+            git -C "$T" remote add origin https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+            git -C "$T" sparse-checkout init --cone
+            git -C "$T" sparse-checkout set clang-r596125
+            for n in 1 2 3 4; do
+              if git -C "$T" -c protocol.version=2 fetch --depth=1 --filter=blob:none origin "$AOSP_CLANG_COMMIT"; then break; fi
+              test "$n" -lt 4; sleep 15
+            done
+            for n in 1 2 3 4; do
+              if git -C "$T" checkout --force --quiet --detach "$AOSP_CLANG_COMMIT" && test -x "$T/clang-r596125/bin/clang"; then break; fi
+              test "$n" -lt 4; sleep 15
+            done
+          fi
+          test "$(git -C "$T" rev-parse HEAD)" = "$AOSP_CLANG_COMMIT"
+          "$T/clang-r596125/bin/clang" --version | tee artifacts/compiler.txt
+          grep -Fq r596125 artifacts/compiler.txt
+          grep -Fq de03d430485c884861198b25459851f429cbdbad artifacts/compiler.txt
+      - name: Run historical BakaSU manual-hook audit
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/GiulianoB-1/A526B-Mangrove-Kernel/743b3b2bda86f50e6fc08fb6b90775bb0e61406b/scripts/171_audit_touchgrass_bakasu_hook_abi.py -o /tmp/audit.py
+          python3 /tmp/audit.py workspace/touchgrass-a52xq | tee artifacts/bakasu-hook-audit.txt
+      - name: Compile P179b source (no patch generators)
+        run: |
+          set -Eeuo pipefail
+          K="$GITHUB_WORKSPACE/workspace/touchgrass-a52xq"
+          B="$GITHUB_WORKSPACE/.toolchains/aosp-clang/clang-r596125/bin"
+          export ARCH=arm64 PROJECT_NAME=a52xq CONFIG_DRV_BUILD_IN=Y
+          export PATH="$K/toolchain/toolchains-gcc-10.3.0/bin:$B:$PATH"
+          export CROSS_COMPILE="$K/toolchain/toolchains-gcc-10.3.0/bin/aarch64-buildroot-linux-gnu-"
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CC="$B/clang" KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y
+          export CLANG_AUTOFDO_PROFILE="$GITHUB_WORKSPACE/.profiles/a52xq.autofdo"
+          export A52_THINLTO_CACHE_DIR="$GITHUB_WORKSPACE/.thinlto-link-cache"
+          args=( -C "$K" O="$K/out" DTC_EXT="$K/tools/dtc" CONFIG_BUILD_ARM64_DT_OVERLAY=y LD="$B/ld.lld" KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y )
+          mkdir -p "$K/out"
+          make "${args[@]}" a52xq_defconfig 2>&1 | tee artifacts/defconfig.log
+          make "${args[@]}" -j4 2>&1 | tee artifacts/direct-build.log
+          grep -Fq 'BakaSU version code: 35171' artifacts/direct-build.log
+          grep -Fq 'v4.2.0-rc3-239e1e88-dirty@BakaSU' artifacts/direct-build.log
+          grep -Eq 'LTO[[:space:]]+vmlinux[.]o' artifacts/direct-build.log
+          for config in KSU KSU_MANUAL_HOOK KSU_SUSFS AUTOFDO_CLANG THINLTO FUSE_PASSTHROUGH; do
+            grep -Fxq "CONFIG_${config}=y" "$K/out/.config"
+          done
+          test -s "$K/out/arch/arm64/boot/Image"
+          test -s "$K/out/vmlinux"
+          cp "$K/out/.config" artifacts/direct.config
+          cp "$K/out/System.map" artifacts/direct.System.map
+          sha256sum "$K/out/arch/arm64/boot/Image" "$K/out/vmlinux" | tee artifacts/direct-binary.sha256
+      - name: Gate unchanged config and preserved FUSE/CASS markers
+        run: |
+          set -Eeuo pipefail
+          K=workspace/touchgrass-a52xq
+          cmp "$K/out/.config" candidate/final.config
+          for marker in 'CASS+EEVDF77 hybrid CPU placement' 'TG_FUSE_FIX ATTACH' 'TG_FUSE_FIX FALLBACK' 'TG_FUSE_DIAG REGISTER' 'TG_FUSE_DIAG CLOSE' 'TG_FUSE_DIAG OPEN' 'TG_FUSE_DIAG FINISH' 'TG_FUSE_DIAG WRITE_ERR' 'TG_FUSE_DIAG WRITE' 'tg_diag_uid' 'TG_MGLRU_LOCK: enable refused' 'tg_mglru=' 'P179u: USB event before dwc3-msm probe, deferred' 'P179u: dwc3-msm probe start' 'P179u: probe ready replay' 'P179u: defer: USB3_GDSC' 'P179u: host start defer: vbus_dwc3 regulator' 'P179a: %s: sound card/jack callback unavailable; reporting 0' 'P179b: subsystem_get name=%s fw=%s rc=%ld attempt=%u; retry timeout (60s)' 'P179b: subsystem_get name=%s rc=%ld attempt=%u; retry timeout (60s)' 'P179b: QMP header magic=' 'P179b: PIL defer target='; do
+            grep -aFq "$marker" "$K/out/arch/arm64/boot/Image"
+            echo "compiled_marker=$marker"
+          done | tee artifacts/diagnostic-markers.txt
+          if grep -aFq 'A52 CASS P162: isolation + Samsung boost/RTG + efficient fit policy active' "$K/out/arch/arm64/boot/Image" || grep -aFq 'CASS+EEVDF77 hybrid fair CPU placement path is active' "$K/out/arch/arm64/boot/Image"; then
+            echo "::error::Removed CASS hot-path marker still present"
+            exit 1
+          fi
+          grep -Fxq CONFIG_LRU_GEN=y "$K/out/.config"
+          grep -Fxq '# CONFIG_LRU_GEN_ENABLED is not set' "$K/out/.config"
+          grep -Fxq CONFIG_SND_SOC_SAMSUNG_AUDIO=y "$K/out/.config"
+          grep -Fxq CONFIG_MSM_CDSP_LOADER=y "$K/out/.config"
+          grep -Fxq CONFIG_FUSE_FS=y "$K/out/.config"
+          grep -Fxq CONFIG_FUSE_PASSTHROUGH=y "$K/out/.config"
+          {
+            echo "classification=P179B_DSP_RETRY_CLAUDE_APPROVED_SOURCE"
+            echo "source_commit=$TG_SHA"
+            echo "baseline_commit=$TG_BASE"
+            echo "reviewed_parent=$TG_PARENT"
+            echo "claude_source_review=APPROVED_2026-12-04"
+            echo "approved_cass_commit=$TG_CASS"
+            echo "approved_lock_commit=$TG_LOCK"
+            echo "raw_config=MATCH"
+            echo "original_binary_equivalence=NOT_PROVEN"
+            echo "flash_authorization=NO_PENDING_BUILD_AUDIT"
+            echo "mglru_policy=DEFAULT_OFF_EXPLICIT_BOOT_OPT_IN"
+            echo "p173b_fuse_fix=PRESERVED_EXACT_SOURCE_BLOBS"
+            echo "p179u_usb_fix=PRESERVED_EXACT_SOURCE_BLOB"
+            echo "audio_dsp_root_cause=UNRESOLVED"
+          } | tee artifacts/STATUS.txt
+          mkdir -p p179b-review
+          cp "$K/out/arch/arm64/boot/Image" p179b-review/Image.p179b-audio
+          cp "$K/out/System.map" p179b-review/System.map
+          cp "$K/out/.config" p179b-review/final.config
+          cp artifacts/STATUS.txt p179b-review/
+          (cd p179b-review; sha256sum Image.p179b-audio System.map final.config STATUS.txt > SHA256SUMS)
+      - name: Check out exact AnyKernel3 installer tools
+        uses: actions/checkout@v4
+        with:
+          repository: osm0sis/AnyKernel3
+          ref: 1c9a500dd4aa8081952523126e97eb155aed941b
+          path: packaging/AnyKernel3
+          persist-credentials: false
+      - name: Assemble and verify P179b boot-only installer
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C packaging/AnyKernel3 rev-parse HEAD)" = 1c9a500dd4aa8081952523126e97eb155aed941b
+          mkdir -p flashable
+          python3 - <<'PY' | tee artifacts/package-audit.txt
+          import hashlib, os, pathlib, stat, zipfile
+          root=pathlib.Path("packaging/AnyKernel3")
+          img=pathlib.Path("p179b-review/Image.p179b-audio").read_bytes()
+          config=pathlib.Path("p179b-review/final.config").read_bytes()
+          def sha(data): return hashlib.sha256(data).hexdigest()
+          assert sha(config)=="a4d67aa594a580e372edbe831db40cf265c76a7b6004bf270b97e2c066684beb"
+          # Exact non-Image/non-metadata members of the hardware-tested P173b ZIP.
+          pinned={
+              "META-INF/com/google/android/update-binary":("cf3ebe7183d5e3f25e9215cde7ef9dd956e836232a70f2a671891ab4889c7e7d",0o100755),
+              "META-INF/com/google/android/updater-script":("ec154e2509d82dd1e409355faa600ce3f146b372047f449322a7b40d108f5deb",0o100644),
+              "tools/busybox":("66436dc1e97d22886ed2d35bd69a9cb82bb0fdba4e4267c5184cee1d39a2f5f4",0o100755),
+              "tools/magiskboot":("0b19472b291ce9033c29a83155ff4c1b18be9d1d17d901d63e50f57436378762",0o100755),
+              "tools/ak3-core.sh":("5c3f2ec85f18311552da79dfc2631509c59c763b099682c30ea538f2ee7a9aab",0o100755),
+              "tools/snapshotupdater_static":("80114a51ed79f4f96d0fc6d6e002496c7c11b7e4308293a0c618392cb0e6168c",0o100755),
+              "tools/httools_static":("14452e76ac06ea982a8ec597eeca96c91fe20fce12a784de547cd763d508b33f",0o100755),
+              "tools/lptools_static":("28f288a0312fecbab4422d3d425d9c973591f92400036a19d9536f7f22299d67",0o100755),
+              "tools/magiskpolicy":("e5fafc1fa9486950ce9ba476f5723754d260014515ced72b4560238e6c560f3a",0o100755),
+              "tools/fec":("93e567ffbdfb5be127bfaa87c803d1d3189cc0a88a3c50034927ca00fec663a8",0o100755),
+          }
+          # Hardware-tested script, byte-for-byte verified before changing only its title.
+          template="""### AnyKernel3 Ramdisk Mod Script
+          ## Samsung Galaxy A52 5G (a52xq)
+
+          properties() { '
+          kernel.string=touchGrass A52xq P173b FUSE FIX - HARDWARE TEST - BakaSU v4.2.0-rc3
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a52xq
+          device.name2=a52xqxx
+          device.name3=SM-A526B
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=false;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          patch_cmdline "sched_eevdf" "sched_eevdf=1";
+          patch_cmdline "sched_cass" "sched_cass=1";
+          repack_ramdisk;
+          flash_boot;
+          """
+          assert sha(template.encode())=="9c6de9aed189229f86f6390b14ecda0559308fafdb37d81a3e24747f9b7c5f4a"
+          installer=template.replace("P173b FUSE FIX - HARDWARE TEST","P179b DSP RETRY DIAGNOSTICS - HARDWARE TEST").encode()
+          assert b"TG_FUSE_FIX FALLBACK" in img and b"TG_FUSE_FIX ATTACH" in img
+          info=("\n".join([
+              "Samsung Galaxy A52 5G P179b DSP RETRY DIAGNOSTICS (controlled hardware test)",
+              "device=a52xq", "model=SM-A526B", "kernel_version=4.19.206-touchGrassKernel",
+              "classification=P179B_DSP_RETRY_CLAUDE_APPROVED_SOURCE",
+              "source_commit="+os.environ["TG_SHA"], "baseline_commit="+os.environ["TG_BASE"],
+              "reviewed_parent="+os.environ["TG_PARENT"], "claude_source_review=APPROVED_2026-12-04",
+              "approved_cass_commit="+os.environ["TG_CASS"], "approved_lock_commit="+os.environ["TG_LOCK"],
+              "build_run="+os.environ["GITHUB_RUN_ID"],
+              "bakasu_commit=239e1e8871b8fcd51a6e5b3002e0ba522fdd99fb",
+              "bakasu_version=35171",
+              "anykernel3_commit=1c9a500dd4aa8081952523126e97eb155aed941b",
+              "boot_partition=/dev/block/by-name/boot",
+              "kernel_config_sha256="+sha(config),
+              "image_sha256="+sha(img), "image_bytes="+str(len(img)),
+              "scheduler_cmdline=sched_eevdf=1 sched_cass=1",
+              "module_install=disabled", "vulkan_module_install=removed", "flash_authorization=NO_PENDING_BUILD_AUDIT", "mglru_policy=DEFAULT_OFF_EXPLICIT_BOOT_OPT_IN",
+              "p173b_fuse_fix=preserved", "physical_boot_test=pending",
+              "original_binary_equivalence=NOT_PROVEN",
+              "installer_template_sha256=1e4c919534d40343d81ed2762afde7a4614c19f73a6cddef6b0c32072d209265",
+          ])+"\n").encode()
+          members={"anykernel.sh":(installer,0o100755),"Image":(img,0o100644),"BUILD-INFO.txt":(info,0o100644)}
+          for name,(digest,mode) in pinned.items():
+              p=root/name
+              assert p.is_file() and not p.is_symlink(),name
+              data=p.read_bytes()
+              assert sha(data)==digest,(name,sha(data),digest)
+              members[name]=(data,mode)
+          dirs=["META-INF/","META-INF/com/","META-INF/com/google/","META-INF/com/google/android/","tools/"]
+          for name in dirs: members[name]=(b"",0o40755)
+          target=pathlib.Path("flashable/touchGrass-A52xq-P179b-DSP-RETRY-DIAGNOSTICS-BOOT-ONLY.zip")
+          with zipfile.ZipFile(target,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+              for name,(data,mode) in members.items():
+                  i=zipfile.ZipInfo(name)
+                  i.create_system=3
+                  i.external_attr=(mode<<16)|(0x10 if name.endswith("/") else 0)
+                  z.writestr(i,data,compress_type=zipfile.ZIP_DEFLATED)
+          with zipfile.ZipFile(target) as z:
+              assert z.testzip() is None
+              assert len(z.namelist())==18 and set(z.namelist())==set(members)
+              for name,(data,mode) in members.items():
+                  assert z.read(name)==data and (z.getinfo(name).external_attr>>16)==mode,name
+                  print(f"{sha(data)} {mode:o} {name}")
+              assert z.read("Image")==img
+          digest=sha(target.read_bytes())
+          pathlib.Path("flashable/SHA256SUMS").write_text(digest+"  "+target.name+"\n")
+          pathlib.Path("flashable/IMAGE-SHA256.txt").write_text(sha(img)+"  Image\n")
+          print("ZIP_SHA256="+digest)
+          print("IMAGE_SHA256="+sha(img))
+          print("PASS: exact P173b installer tools, only title changed, boot-only, no modules")
+          PY
+          (cd flashable; sha256sum -c SHA256SUMS)
+      - name: Upload P179b boot-only ZIP (NO FLASH pending audit)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P179B-DSP-RETRY-DIAGNOSTICS-FLASHABLE-ZIP
+          path: flashable/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Upload raw fix candidate Image for review only (NO FLASH)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P179B-DSP-RETRY-DIAGNOSTICS-IMAGE-NO-FLASH
+          path: p179b-review/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Upload direct-build evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TG-P179B-DSP-RETRY-DIAGNOSTICS-BUILD-AUDIT
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 90
